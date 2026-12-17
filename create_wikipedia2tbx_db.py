@@ -7,10 +7,10 @@ import sqlite3
 import sys
 import xml.etree.ElementTree as ET
 
-# Expressions regulars per a categories del wikitext i tuples SQL
+# Expressions regulars per a categories del wikitext i tuples SQL (admet espais opcionals)
 RE_CATEGORY = re.compile(r"\[\[Category:([^|\]]+)(?:\|[^\]]*)?\]\]", re.IGNORECASE)
-RE_PAGE = re.compile(r"\((\d+),0,'((?:[^'\\]|\\.)*)'")
-RE_LANGLINK = re.compile(r"\((\d+),'([^']*)','((?:[^'\\]|\\.)*)'\)")
+RE_PAGE = re.compile(r"\(\s*(\d+)\s*,\s*0\s*,\s*'((?:[^'\\]|\\.)*)'")
+RE_LANGLINK = re.compile(r"\(\s*(\d+)\s*,\s*'([^']*)'\s*,\s*'((?:[^'\\]|\\.)*)'\s*\)")
 
 
 def unescape_sql(text):
@@ -24,53 +24,72 @@ def init_db(db_path):
     conn = sqlite3.connect(db_path)
     cur = conn.cursor()
 
-    # Optimitzacions de velocitat per a insercions massives
+    # Mida de pàgina gran (32 KB) per reduir sobrecàrrega i millorar compressió
+    cur.execute("PRAGMA page_size = 32768;")
     cur.execute("PRAGMA synchronous = OFF;")
     cur.execute("PRAGMA journal_mode = MEMORY;")
-    cur.execute("PRAGMA cache_size = -64000;")  # 64 MB de memòria cau
+    cur.execute("PRAGMA cache_size = -128000;")
 
+    # Taula d'articles amb clau numèrica compacta
     cur.execute("""
         CREATE TABLE entry (
-            entry_id TEXT PRIMARY KEY,
+            id INTEGER PRIMARY KEY,
+            slug TEXT UNIQUE,
             title TEXT
-        )
+        );
     """)
+
+    # Diccionari de categories per no repetir textos
+    cur.execute("""
+        CREATE TABLE cat_dict (
+            id INTEGER PRIMARY KEY,
+            name TEXT UNIQUE
+        );
+    """)
+
+    # Relació article <-> categoria només amb enters (sense id autoincrement)
     cur.execute("""
         CREATE TABLE category (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            entry_id TEXT,
-            category TEXT
-        )
+            entry_id INTEGER,
+            cat_id INTEGER
+        );
     """)
+
+    # Traduccions apuntant a l'enter entry_id
     cur.execute("""
         CREATE TABLE translation (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            entry_id TEXT,
-            translation TEXT,
-            lang TEXT
-        )
+            entry_id INTEGER,
+            lang TEXT,
+            translation TEXT
+        );
     """)
+
     conn.commit()
     return conn
 
 
-def process_articles_and_categories(dump_path, conn):
+def process_all(articles_bz2, page_sql_gz, langlinks_sql_gz, db_path, target_langs):
+    conn = init_db(db_path)
     cur = conn.cursor()
+
+    slug_to_id = {}
+    cat_to_id = {}
+    next_entry_id = 1
+    next_cat_id = 1
+
     batch_entries = []
-    batch_categories = []
-    batch_size = 10000
-    total_articles = 0
+    batch_cats_dict = []
+    batch_cat_links = []
+    batch_size = 20000
 
-    print(f"[1/3] Processant articles i categories des de {dump_path}...")
-
-    with bz2.open(dump_path, "rb") as f:
+    # --- PAS 1: Articles i categories des de l'XML ---
+    print(f"[1/3] Processant articles i categories des de {articles_bz2}...")
+    with bz2.open(articles_bz2, "rb") as f:
         context = ET.iterparse(f, events=("end",))
         for event, elem in context:
             tag = elem.tag.split("}")[-1]
-
             if tag == "page":
                 ns_elem = elem.find("./{*}ns")
-                # Només espai de noms principal (0) i sense redireccions
                 if ns_elem is not None and ns_elem.text == "0":
                     if elem.find("./{*}redirect") is None:
                         title_elem = elem.find("./{*}title")
@@ -78,135 +97,176 @@ def process_articles_and_categories(dump_path, conn):
 
                         if title_elem is not None and text_elem is not None and text_elem.text:
                             raw_title = title_elem.text.strip()
-                            entry_id = raw_title.replace(" ", "_")
-                            wikitext = text_elem.text
+                            slug = raw_title.replace(" ", "_")
 
-                            batch_entries.append((entry_id, raw_title))
+                            # Evita duplicats que provoquen UNIQUE constraint failed: entry.slug
+                            if slug in slug_to_id:
+                                elem.clear()
+                                continue
+
+                            wikitext = text_elem.text
+                            eid = next_entry_id
+                            next_entry_id += 1
+                            slug_to_id[slug] = eid
+
+                            # Si title == slug, estalviem espai desant NULL
+                            stored_title = None if raw_title == slug else raw_title
+                            batch_entries.append((eid, slug, stored_title))
 
                             for cat in RE_CATEGORY.findall(wikitext):
                                 clean_cat = cat.strip()
                                 if clean_cat:
-                                    batch_categories.append((entry_id, clean_cat))
-
-                            total_articles += 1
+                                    cid = cat_to_id.get(clean_cat)
+                                    if cid is None:
+                                        cid = next_cat_id
+                                        next_cat_id += 1
+                                        cat_to_id[clean_cat] = cid
+                                        batch_cats_dict.append((cid, clean_cat))
+                                    batch_cat_links.append((eid, cid))
 
                             if len(batch_entries) >= batch_size:
                                 cur.executemany(
-                                    "INSERT OR IGNORE INTO entry (entry_id, title) VALUES (?, ?)",
+                                    "INSERT OR IGNORE INTO entry (id, slug, title) VALUES (?, ?, ?)",
                                     batch_entries
                                 )
+                                if batch_cats_dict:
+                                    cur.executemany(
+                                        "INSERT OR IGNORE INTO cat_dict (id, name) VALUES (?, ?)",
+                                        batch_cats_dict
+                                    )
                                 cur.executemany(
-                                    "INSERT INTO category (entry_id, category) VALUES (?, ?)",
-                                    batch_categories
+                                    "INSERT INTO category (entry_id, cat_id) VALUES (?, ?)",
+                                    batch_cat_links
                                 )
                                 conn.commit()
                                 batch_entries.clear()
-                                batch_categories.clear()
-                                print(f"   Articles processats: {total_articles}", end="\r")
-
+                                batch_cats_dict.clear()
+                                batch_cat_links.clear()
+                                print(f"   Articles processats: {eid}", end="\r")
                 elem.clear()
 
     if batch_entries:
-        cur.executemany("INSERT OR IGNORE INTO entry (entry_id, title) VALUES (?, ?)", batch_entries)
-        cur.executemany("INSERT INTO category (entry_id, category) VALUES (?, ?)", batch_categories)
+        cur.executemany("INSERT OR IGNORE INTO entry (id, slug, title) VALUES (?, ?, ?)", batch_entries)
+        if batch_cats_dict:
+            cur.executemany("INSERT OR IGNORE INTO cat_dict (id, name) VALUES (?, ?)", batch_cats_dict)
+        cur.executemany("INSERT INTO category (entry_id, cat_id) VALUES (?, ?)", batch_cat_links)
         conn.commit()
+    print(f"\n   Total d'articles: {next_entry_id - 1} | Categories úniques: {next_cat_id - 1}")
 
-    print(f"\n   Total d'articles i categories inserits: {total_articles}")
-
-
-def load_page_map(page_sql_gz):
-    print(f"[2/3] Carregant mapa d'identificadors des de {page_sql_gz}...")
-    page_map = {}
+    # --- PAS 2: Mapa page_id -> entry_id (amb suport multi-línia per a INSERT INTO) ---
+    print(f"[2/3] Mapejant identificadors de pàgina des de {page_sql_gz}...")
+    wiki_page_to_eid = {}
+    in_insert = False
     with gzip.open(page_sql_gz, "rt", encoding="utf-8", errors="replace") as f:
         for line in f:
             if line.startswith("INSERT INTO `page`"):
+                in_insert = True
                 for match in RE_PAGE.finditer(line):
                     page_id = int(match.group(1))
-                    page_title = unescape_sql(match.group(2))
-                    page_map[page_id] = page_title
-    print(f"   Total d'entrades carregades al mapa: {len(page_map)}")
-    return page_map
+                    slug = unescape_sql(match.group(2))
+                    eid = slug_to_id.get(slug)
+                    if eid is not None:
+                        wiki_page_to_eid[page_id] = eid
+                if line.rstrip().endswith(";"):
+                    in_insert = False
+                continue
 
+            if in_insert:
+                for match in RE_PAGE.finditer(line):
+                    page_id = int(match.group(1))
+                    slug = unescape_sql(match.group(2))
+                    eid = slug_to_id.get(slug)
+                    if eid is not None:
+                        wiki_page_to_eid[page_id] = eid
+                if line.rstrip().endswith(";"):
+                    in_insert = False
 
-def process_langlinks(langlinks_sql_gz, page_map, conn, target_langs=None):
-    cur = conn.cursor()
-    batch = []
-    batch_size = 25000
+    # Alliberem memòria abans del pas final
+    slug_to_id.clear()
+    cat_to_id.clear()
+    print(f"   Pàgines mapejades: {len(wiki_page_to_eid)}")
+
+    # --- PAS 3: Traduccions des de langlinks.sql.gz (amb suport multi-línia per a INSERT INTO) ---
+    print(f"[3/3] Important traduccions des de {langlinks_sql_gz}...")
+    batch_trans = []
     inserted = 0
-
-    print(f"[3/3] Important enllaços interlingüístics des de {langlinks_sql_gz}...")
+    in_insert = False
     with gzip.open(langlinks_sql_gz, "rt", encoding="utf-8", errors="replace") as f:
         for line in f:
             if line.startswith("INSERT INTO `langlinks`"):
+                in_insert = True
                 for match in RE_LANGLINK.finditer(line):
                     page_id = int(match.group(1))
                     lang = match.group(2)
-
                     if target_langs and lang not in target_langs:
                         continue
-
-                    entry_id = page_map.get(page_id)
-                    if entry_id:
+                    eid = wiki_page_to_eid.get(page_id)
+                    if eid is not None:
                         translation = unescape_sql(match.group(3)).strip()
                         if translation:
-                            batch.append((entry_id, translation, lang))
+                            batch_trans.append((eid, lang, translation))
+                if line.rstrip().endswith(";"):
+                    in_insert = False
+                continue
 
-                if len(batch) >= batch_size:
+            if in_insert:
+                for match in RE_LANGLINK.finditer(line):
+                    page_id = int(match.group(1))
+                    lang = match.group(2)
+                    if target_langs and lang not in target_langs:
+                        continue
+                    eid = wiki_page_to_eid.get(page_id)
+                    if eid is not None:
+                        translation = unescape_sql(match.group(3)).strip()
+                        if translation:
+                            batch_trans.append((eid, lang, translation))
+
+                if len(batch_trans) >= 50000:
                     cur.executemany(
-                        "INSERT INTO translation (entry_id, translation, lang) VALUES (?, ?, ?)",
-                        batch
+                        "INSERT INTO translation (entry_id, lang, translation) VALUES (?, ?, ?)",
+                        batch_trans
                     )
                     conn.commit()
-                    inserted += len(batch)
-                    batch.clear()
+                    inserted += len(batch_trans)
+                    batch_trans.clear()
                     print(f"   Traduccions inserides: {inserted}", end="\r")
 
-    if batch:
+                if line.rstrip().endswith(";"):
+                    in_insert = False
+
+    if batch_trans:
         cur.executemany(
-            "INSERT INTO translation (entry_id, translation, lang) VALUES (?, ?, ?)",
-            batch
+            "INSERT INTO translation (entry_id, lang, translation) VALUES (?, ?, ?)",
+            batch_trans
         )
         conn.commit()
-        inserted += len(batch)
+        inserted += len(batch_trans)
+    print(f"\n   Total de traduccions: {inserted}")
 
-    print(f"\n   Total de traduccions inserides: {inserted}")
-
-
-def build_database(articles_bz2, page_sql_gz, langlinks_sql_gz, db_path, target_langs):
-    conn = init_db(db_path)
-
-    # Pas 1: Articles i categories
-    process_articles_and_categories(articles_bz2, conn)
-
-    # Pas 2: Mapa page_id -> entry_id
-    page_map = load_page_map(page_sql_gz)
-
-    # Pas 3: Traduccions (enllaços interlingüístics)
-    process_langlinks(langlinks_sql_gz, page_map, conn, target_langs)
-
-    # Pas 4: Creació d'índexs
-    print("Creant índexs per optimitzar les cerques...")
-    cur = conn.cursor()
-    cur.execute("CREATE INDEX idx_category ON category(category);")
-    cur.execute("CREATE INDEX idx_translation_entry_lang ON translation(entry_id, lang);")
+    # --- PAS 4: Índexs i compactació ---
+    print("Creant índexs i compactant (VACUUM)...")
+    cur.execute("CREATE INDEX idx_cat_links ON category(cat_id);")
+    cur.execute("CREATE INDEX idx_trans_eid_lang ON translation(entry_id, lang);")
     conn.commit()
+    cur.execute("VACUUM;")
     conn.close()
-    print(f"Procés finalitzat! Base de dades desada a '{db_path}'.")
+
+    size_mb = os.path.getsize(db_path) / (1024 * 1024)
+    print(f"Base de dades finalitzada: '{db_path}' ({size_mb:.1f} MB)")
 
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Genera la base de dades SQLite per a Wikipedia2TBX a partir dels dumps oficials de la Viquipèdia.",
+        description="Genera la base de dades SQLite optimitzada per a Wikipedia2TBX a partir dels dumps oficials de la Viquipèdia.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Exemples d'ús:
-  # Importar només els idiomes seleccionats (recomanat):
-  python create_wikipedia2tbx_db.py enwiki-20261201-pages-articles.xml.bz2 enwiki-20261201-page.sql.gz enwiki-20261201-langlinks.sql.gz -l ca:es:fr:de:it
+  # Importar tots els idiomes disponibles:
+  python create_wikipedia2tbx_db.py enwiki-20261201-pages-articles.xml.bz2 enwiki-20261201-page.sql.gz enwiki-20261201-langlinks.sql.gz
 
-  # Importar tots els idiomes disponibles i desar amb un nom personalitzat:
-  python create_wikipedia2tbx_db.py enwiki-20261201-pages-articles.xml.bz2 enwiki-20261201-page.sql.gz enwiki-20261201-langlinks.sql.gz -o wiki_2026.db
+  # Importar només els idiomes seleccionats (recomanat per reduir la mida):
+  python create_wikipedia2tbx_db.py enwiki-20261201-pages-articles.xml.bz2 enwiki-20261201-page.sql.gz enwiki-20261201-langlinks.sql.gz -l ca:es:fr:de:it
 """
     )
-
     parser.add_argument(
         "articles_dump",
         help="Camí al fitxer d'articles de la Viquipèdia (ex: enwiki-20261201-pages-articles.xml.bz2)"
@@ -222,32 +282,23 @@ def parse_args():
     parser.add_argument(
         "-l", "--langs",
         default=None,
-        help="Codis d'idioma separats per dos punts a importar (ex: ca:es:fr:de). Si s'omet, s'importen tots els idiomes."
+        help="Codis d'idioma separats per dos punts a importar (ex: ca:es:fr:de). Si s'omet, s'importen tots."
     )
     parser.add_argument(
         "-o", "--output",
         default="wikipedia2tbx_database",
         help="Nom o camí de la base de dades SQLite de sortida (per defecte: wikipedia2tbx_database)"
     )
-
     return parser.parse_args()
 
 
 if __name__ == "__main__":
     args = parse_args()
 
-    # Comprovació prèvia que els fitxers d'entrada existeixen
     for filepath in (args.articles_dump, args.page_dump, args.langlinks_dump):
         if not os.path.isfile(filepath):
             print(f"Error: No s'ha trobat el fitxer '{filepath}'.", file=sys.stderr)
             sys.exit(1)
 
     langs_filter = set(args.langs.split(":")) if args.langs else None
-
-    build_database(
-        articles_bz2=args.articles_dump,
-        page_sql_gz=args.page_dump,
-        langlinks_sql_gz=args.langlinks_dump,
-        db_path=args.output,
-        target_langs=langs_filter
-    )
+    process_all(args.articles_dump, args.page_dump, args.langlinks_dump, args.output, langs_filter)
